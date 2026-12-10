@@ -1,122 +1,102 @@
 # async-fetcher
 
-`async-fetcher` is a lightweight Go package that provides an ergonomic, type-safe way to run asynchronous computations and retrieve their results using an `Async/Await`-like pattern. It is designed for concurrent execution of multiple functions, with safe result fetching and panic handling.
+`async-fetcher` is a Go package for running typed computations concurrently and awaiting their results. Each fetcher runs once and makes its result available to multiple callers.
 
 ## Features
 
-- **Async/Await Syntax:** Easily start async computations and await their results.
-- **Type Safety:** Generics ensure compile-time type safety for arguments and return values.
-- **Parallel Execution:** Run multiple fetchers in parallel and await their results independently.
-- **Panic Handling:** Register global panic handlers for robust error recovery.
-- **Context Support:** Integrates with Go's `context.Context` for cancellation and deadlines.
-- **No External Dependencies:** Pure Go, no third-party libraries required.
+- Type-safe functions and results using Go generics.
+- Parallel execution and concurrent result retrieval.
+- Context cancellation, optional timeouts, and detached contexts for work that must outlive its caller.
+- Panic recovery that reports a panic as an error from `Await`.
 
 ## Installation
 
+Requires Go 1.21 or later.
+
 ```bash
-go get github.com/ashutosh-bh/async-fetcher/async
+go get github.com/Ashutosh-bh/async-fetcher/async
 ```
 
 ## Usage
 
-### Basic Example
+### Basic example
 
 ```go
 package main
 
 import (
-	"context"
-	"fmt"
-	"time"
-	"yourmodule/async"
+    "context"
+    "fmt"
+
+    "github.com/Ashutosh-bh/async-fetcher/async"
 )
 
 func fetchUser(ctx context.Context, id int) (string, error) {
-	time.Sleep(100 * time.Millisecond)
-	if id <= 0 {
-		return "", fmt.Errorf("invalid user ID")
-	}
-	return fmt.Sprintf("user-%d", id), nil
+    if id <= 0 {
+        return "", fmt.Errorf("invalid user ID")
+    }
+    return fmt.Sprintf("user-%d", id), nil
 }
 
 func main() {
-	ctx := context.Background()
-	fetcher := async.Async(fetchUser, 42).Run(ctx)
-	val, err := fetcher.Await()
-	if err != nil {
-		fmt.Println("Error:", err)
-		return
-	}
-	fmt.Println("Fetched:", val)
+    fetcher := async.Async(fetchUser, 42).Run(context.Background())
+    user, err := fetcher.Await()
+    if err != nil {
+        fmt.Println("Error:", err)
+        return
+    }
+    fmt.Println("Fetched:", user)
 }
 ```
 
-### Running Multiple Fetchers in Parallel
+### Running fetchers in parallel
+
+Start each fetcher before awaiting its result:
 
 ```go
 ctx := context.Background()
 f1 := async.Async(fetchUser, 1).Run(ctx)
 f2 := async.Async(fetchUser, 2).Run(ctx)
-f3 := async.Async(fetchUser, 3).Run(ctx)
 
-v1, err1 := f1.Await()
-v2, err2 := f2.Await()
-v3, err3 := f3.Await()
+user1, err1 := f1.Await()
+user2, err2 := f2.Await()
 ```
 
-### Panic Handling
+### Timeouts and detached contexts
 
-Register global panic handlers to catch panics from async computations:
+Use `WithTimeout` before `Run` to give a computation a deadline. By default, the caller's cancellation and earlier deadline still apply. A non-positive timeout adds no deadline.
 
 ```go
-async.SetPanicHandlers(func(ctx context.Context, r interface{}) {
-	fmt.Printf("Panic caught: %v\n", r)
-})
+f := async.WithTimeout(async.Async(fetchUser, 42), 500*time.Millisecond)
+user, err := f.Run(ctx).Await()
 ```
 
-## API Reference
+Use `WithChildContext` before `Run` to detach the computation from the caller's cancellation and deadline while retaining its context values. Pair it with a timeout to bound detached work:
 
-### `Async(fn, arg)`
+```go
+f := async.Async(fetchUser, 42)
+f = async.WithChildContext(f)
+f = async.WithTimeout(f, 2*time.Second)
+user, err := f.Run(ctx).Await()
+```
 
-Creates a new `Fetcher` for the provided function and argument. The computation does not start until `Run` is called.
+These snippets use `context` and `time` from the standard library and the `fetchUser` function from the basic example.
 
-- `fn`: Function with signature `func(context.Context, A) (T, error)`
-- `arg`: Argument of type `A`
+Cancellation is cooperative: the function must observe its context and return for `Await` to complete. If the context is already done when execution begins, the function is skipped and `Await` returns the context error. If the context becomes done during execution and the function returns no error, `Await` returns the context error along with the function's value. If the function returns an error, that error is preserved. A function that ignores cancellation can continue past the deadline and keep `Await` blocked.
 
-### `Run(ctx)`
+### Panic handling
 
-Starts the asynchronous computation in a new goroutine. Returns the `Fetcher` itself for chaining.
+A panic in the computation is recovered and returned as an error by `Await`. There is no global panic-handler API.
 
-### `Await()`
+## API reference
 
-Blocks until the computation is complete and returns the result and error. Panics if called before `Run`.
-
-### `SetPanicHandlers(handlers...)`
-
-Sets global panic handlers to be invoked if a panic occurs in any async computation.
-
-## Design Notes
-
-- **Concurrency:** Each fetcher runs in its own goroutine. Results are safely retrievable from multiple goroutines.
-- **Context Awareness:** If the context is cancelled before or during execution, the error is set accordingly.
-- **Single Await:** Once the computation is complete, `Await` can be called multiple times to retrieve the result.
-
-## Optimization Details
-
-This package is highly optimized for concurrent usage and memory efficiency:
-
-- **Channel Used Only for Signaling:** The internal channel in each `Fetcher` is used solely to signal completion of the asynchronous job. No data is sent through the channel; it is simply closed when the job is done.
-- **Immediate Channel Closure:** As soon as the computation finishes (success, error, or panic), the channel is closed. This allows all goroutines waiting on `Await()` to proceed without delay.
-- **Garbage Collector Friendly:** Since the channel is only used for signaling and is closed immediately, the Go garbage collector is never blocked, even if multiple goroutines are reading from the same channel. There is no risk of goroutine leaks or memory retention due to lingering channel references.
-- **Safe Multiple Reads:** Multiple calls to `Await()` are safe and efficient. All readers are simply waiting for the channel to close, which is a non-blocking operation for the garbage collector and runtime.
-
-This design ensures minimal memory footprint, fast signaling, and robust concurrent access, making `async-fetcher` suitable for high-performance applications.
+- `Async(fn, arg)` creates a fetcher for a function with signature `func(context.Context, A) (T, error)`. It does not start the computation.
+- `WithTimeout(f, timeout)` configures a positive timeout on the context used by the computation. Call it before `Run`; it returns the fetcher for chaining.
+- `WithChildContext(f)` removes the caller's cancellation and deadline from the computation's context while preserving values. Call it before `Run`; it returns the fetcher for chaining.
+- `Run(ctx)` starts the computation in a goroutine and returns the fetcher. Subsequent calls do not start it again. Configure and start a fetcher before sharing it with concurrent callers; concurrent calls to `Run` are not synchronized.
+- `Await()` waits for the computation and returns its value and error. It panics if called before `Run`. After `Run`, multiple goroutines may call `Await`, and repeated calls return the same result.
 
 ## Testing
-
-Unit tests are provided in `async/fetcher_test.go` covering success, error, panic, concurrent awaits, and panic handler invocation.
-
-Run tests with:
 
 ```bash
 go test ./async
@@ -124,18 +104,8 @@ go test ./async
 
 ## Contributing
 
-Contributions are welcome! Please open issues or submit pull requests for improvements or bug fixes.
-
-1. Fork the repository.
-2. Create your feature branch (`git checkout -b feature/fooBar`).
-3. Commit your changes (`git commit -am 'Add some fooBar'`).
-4. Push to the branch (`git push origin feature/fooBar`).
-5. Open a pull request.
+Contributions are welcome! Please open an issue or submit a pull request for improvements or bug fixes.
 
 ## License
 
 MIT License. See [LICENSE](LICENSE) for details.
-
-## Acknowledgements
-
-Inspired by async/await patterns in other languages, adapted for Go's concurrency model.
